@@ -144,8 +144,32 @@ pub struct CandidateList {
 
 impl CandidateList {
     pub fn page_start(&self) -> usize {
-        let page_size = self.page_size.max(1);
-        self.selected / page_size * page_size
+        page_start(self.selected, self.page_size)
+    }
+}
+
+fn page_start(selected: usize, page_size: usize) -> usize {
+    let size = page_size.max(1);
+    selected / size * size
+}
+
+/// Candidate strings borrowed from the current session.
+pub struct CandidateListRef<'a> {
+    pub items: &'a [String],
+    pub selected: usize,
+    pub page_size: usize,
+    pub kind: ListKind,
+}
+
+impl CandidateListRef<'_> {
+    pub fn page_start(&self) -> usize {
+        page_start(self.selected, self.page_size)
+    }
+
+    pub fn page(&self) -> &[String] {
+        let start = self.page_start();
+        let end = (start + self.page_size).min(self.items.len());
+        &self.items[start..end]
     }
 }
 
@@ -816,8 +840,14 @@ impl Session {
                 spans,
             };
         }
-        let text = format!("{}{}{}", c.before, c.composer.preedit(), c.after);
-        let caret = c.before.len() + c.composer.preedit().len();
+        let kana = c.composer.kana();
+        let pending = c.composer.pending();
+        let caret = c.before.len() + kana.len() + pending.len();
+        let mut text = String::with_capacity(caret + c.after.len());
+        text.push_str(&c.before);
+        text.push_str(kana);
+        text.push_str(pending);
+        text.push_str(&c.after);
         let spans = if text.is_empty() {
             vec![]
         } else {
@@ -828,21 +858,27 @@ impl Session {
 
     /// Kind of candidate list currently open, without cloning the candidates.
     pub fn candidate_list_kind(&self) -> Option<ListKind> {
-        match self.conv.as_ref() {
-            None if self.comp.suggestions.is_empty() => None,
-            None => Some(ListKind::Suggestion),
-            Some(cv) if !cv.window => None,
-            Some(_) => Some(ListKind::Conversion),
-        }
+        self.candidate_list().map(|list| list.kind)
     }
 
     pub fn candidates(&self) -> Option<CandidateList> {
+        let list = self.candidate_list()?;
+        Some(CandidateList {
+            items: list.items.to_vec(),
+            selected: list.selected,
+            page_size: list.page_size,
+            kind: list.kind,
+        })
+    }
+
+    /// Borrows the open list without copying off-page candidates.
+    pub fn candidate_list(&self) -> Option<CandidateListRef<'_>> {
         let Some(cv) = self.conv.as_ref() else {
             if self.comp.suggestions.is_empty() {
                 return None;
             }
-            return Some(CandidateList {
-                items: self.comp.suggestions.clone(),
+            return Some(CandidateListRef {
+                items: &self.comp.suggestions,
                 selected: 0,
                 page_size: self.page_size,
                 kind: ListKind::Suggestion,
@@ -852,8 +888,8 @@ impl Session {
             return None;
         }
         let s = &cv.segs[cv.focus];
-        Some(CandidateList {
-            items: s.cands.clone(),
+        Some(CandidateListRef {
+            items: &s.cands,
             selected: s.selected,
             page_size: self.page_size,
             kind: ListKind::Conversion,
@@ -1661,6 +1697,56 @@ fn append_left_context(buf: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preedit_caret_counts_bytes_before_the_suffix() {
+        let mut session = Session::new();
+        session.comp.before = "前".into();
+        session.comp.composer.push_str("kak");
+        session.comp.after = "後".into();
+        let p = session.preedit();
+        assert_eq!(p.text, "前かk後");
+        assert_eq!(p.caret, "前かk".len());
+        assert_eq!(p.spans, [(0, p.text.len(), SpanAttr::Input)]);
+    }
+
+    #[test]
+    fn borrowed_candidates_follow_the_open_window_and_page() {
+        let mut session = Session::new();
+        session.page_size = 2;
+        assert!(session.candidate_list().is_none());
+        session.comp.suggestions = vec!["予測".into()];
+        let suggestions = session.candidate_list().unwrap();
+        assert_eq!(suggestions.kind, ListKind::Suggestion);
+        assert_eq!(suggestions.page(), ["予測"]);
+        session.conv = Some(Converting {
+            segs: vec![SegState {
+                reading: "あ".into(),
+                cands: vec!["亜".into(), "阿".into(), "あ".into()],
+                expanded: false,
+                selected: 2,
+                predicted: false,
+                cloud: 0..0,
+            }],
+            focus: 0,
+            window: false,
+            corrected: false,
+            step: None,
+        });
+        assert!(session.candidate_list_kind().is_none());
+        session.conv.as_mut().unwrap().window = true;
+        let list = session.candidate_list().unwrap();
+        assert_eq!(list.kind, ListKind::Conversion);
+        assert_eq!(list.page_start(), 2);
+        assert_eq!(list.page(), ["あ"]);
+        let owned = session.candidates().unwrap();
+        assert_eq!(owned.items, list.items);
+        assert_eq!(owned.selected, list.selected);
+        session.page_size = 0;
+        let list = session.candidate_list().unwrap();
+        assert_eq!(list.page_start(), 2);
+        assert!(list.page().is_empty());
+    }
 
     #[test]
     fn typed_keys_are_printable_ascii() {
