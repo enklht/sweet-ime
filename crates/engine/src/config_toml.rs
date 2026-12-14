@@ -730,12 +730,13 @@ pub fn keymap_from_table(t: &Table) -> Keymap {
             let Some(action) = ACTIONS.iter().find(|a| a.0 == action_name).map(|a| a.2) else {
                 continue;
             };
-            let when = match entry.get("when").and_then(Value::as_str) {
+            let when = match entry.get("when") {
                 None => When::Always,
-                Some(w) => match WHENS.iter().find(|x| x.0 == w) {
+                Some(Value::String(w)) => match WHENS.iter().find(|x| x.0 == w) {
                     Some(x) => x.2,
                     None => continue,
                 },
+                Some(_) => continue,
             };
             bindings.push(Binding {
                 chord,
@@ -1223,6 +1224,26 @@ mod tests {
         assert!(dir.join("config.txt").exists());
         assert!(!dir.join(CONFIG_FILE_NAME).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_missing_conditions_default_to_always() {
+        let table = parse_table(&format!(
+            r#"
+            version = {KEYMAP_VERSION}
+            bindings = [
+                {{ key = "Space", action = "ime_toggle", when = false }},
+                {{ key = "Tab", action = "ime_toggle", when = "unknown" }},
+                {{ key = "Ctrl+Space", action = "ime_toggle" }},
+                {{ key = "Henkan", action = "convert", when = "composing" }},
+            ]
+        "#
+        ))
+        .unwrap();
+        let bindings = keymap_from_table(&table).bindings;
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].when, When::Always);
+        assert_eq!(bindings[1].when, When::Composing);
     }
 
     #[test]
