@@ -370,6 +370,12 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
         .into_iter()
         .chain(SHARED_ICONS.map(|icon| (icon.file_name(), MAX_ICON_BYTES)));
     for (name, limit) in shared_files {
+        // Serialize the snapshot and its publication with other config writers.
+        let _guard = if name == crate::config_toml::CONFIG_FILE_NAME {
+            Some(crate::config_toml::config_lock(&source.join(name))?)
+        } else {
+            None
+        };
         let dest = shared.join(name);
         match read_limited(&source.join(name), limit) {
             Ok(bytes) => {

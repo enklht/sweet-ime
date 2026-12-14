@@ -22,7 +22,6 @@
 use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use toml::{Table, Value};
 
@@ -72,9 +71,22 @@ pub struct UpdateState {
     pub channel: Option<String>,
 }
 
-fn config_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+/// Lock a persistent sibling because atomic saves replace the config inode.
+/// Keep the handle alive through the write and any legacy file archival.
+pub(crate) fn config_lock(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn read_limited_utf8(path: &Path, limit: u64) -> io::Result<String> {
@@ -1050,7 +1062,9 @@ pub fn load_table_in(dir: &Path) -> (Table, bool) {
         return (table, false);
     }
 
-    let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_guard) = config_lock(&config_path) else {
+        return (load_table_readonly(dir), false);
+    };
     let (mut table, config_unreadable) = match read_table_file(&config_path) {
         Ok(t) => (t, false),
         Err(_) => (Table::new(), true),
@@ -1061,7 +1075,6 @@ pub fn load_table_in(dir: &Path) -> (Table, bool) {
     }
     // Persist config.toml and archive legacy files if `dir` is writable.
     if let Ok(text) = format_table(&table)
-        && std::fs::create_dir_all(dir).is_ok()
         && crate::user_file::write_bytes_synced(&config_path, text.as_bytes()).is_ok()
     {
         archive_legacy_files(dir, &found);
@@ -1088,12 +1101,11 @@ pub fn load_table_readonly(dir: &Path) -> Table {
 /// Fails if `dir/config.toml` already exists but cannot be read or parsed, so
 /// a locked or temporarily unreadable file is never overwritten with defaults.
 pub fn update_in(dir: &Path, f: impl FnOnce(&mut Table)) -> io::Result<()> {
-    let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
     let config_path = dir.join(CONFIG_FILE_NAME);
+    let _guard = config_lock(&config_path)?;
     let mut table = read_table_file(&config_path)?;
     let found = merge_legacy_files_into(dir, &mut table);
     f(&mut table);
-    std::fs::create_dir_all(dir)?;
     let text = format_table(&table)?;
     crate::user_file::write_bytes_synced(&config_path, text.as_bytes())?;
     archive_legacy_files(dir, &found);
@@ -1103,12 +1115,9 @@ pub fn update_in(dir: &Path, f: impl FnOnce(&mut Table)) -> io::Result<()> {
 /// Atomically updates an explicit TOML file path (e.g. a test or custom
 /// settings path).
 pub fn update_file(path: &Path, f: impl FnOnce(&mut Table)) -> io::Result<()> {
-    let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = config_lock(path)?;
     let mut table = read_table_file(path)?;
     f(&mut table);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text = format_table(&table)?;
     crate::user_file::write_bytes_synced(path, text.as_bytes())
 }
@@ -1154,6 +1163,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn concurrent_feedback_opt_out_survives_an_unrelated_save() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const CHILD_DIR: &str = "SWEET_IME_TEST_OPT_OUT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = Path::new(&dir);
+            let lock = std::fs::File::open(dir.join("config.toml.lock")).unwrap();
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            std::fs::write(dir.join("ready"), []).unwrap();
+            crate::alpha_feedback::disable_at(&dir.join(CONFIG_FILE_NAME)).unwrap();
+            return;
+        }
+
+        let dir = temp_dir("opt-out");
+        let path = dir.join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "[feedback]\nconsent = 'receipt'\n").unwrap();
+        let mut child = None;
+        update_file(&path, |table| {
+            assert_eq!(table["feedback"]["consent"].as_str(), Some("receipt"));
+            child = Some(Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config_toml::tests::concurrent_feedback_opt_out_survives_an_unrelated_save")
+                .env(CHILD_DIR, &dir)
+                .spawn().unwrap());
+            let start = Instant::now();
+            while !dir.join("ready").exists() {
+                assert!(child.as_mut().unwrap().try_wait().unwrap().is_none());
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            table.insert("unrelated".into(), Value::Boolean(true));
+        })
+        .unwrap();
+        assert!(child.unwrap().wait().unwrap().success());
+        let table = read_table_file(&path).unwrap();
+        assert!(!table.contains_key("feedback"));
+        assert_eq!(table["unrelated"].as_bool(), Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_failure_keeps_migration_read_only_and_blocks_updates() {
+        let dir = temp_dir("lock-failure");
+        std::fs::create_dir(dir.join("config.toml.lock")).unwrap();
+        std::fs::write(dir.join("config.txt"), "private_mode = on\n").unwrap();
+        let (table, migrated) = load_table_in(&dir);
+        assert!(!migrated);
+        assert!(table.contains_key("options"));
+        assert!(update_in(&dir, |_| panic!()).is_err());
+        assert!(update_file(&dir.join(CONFIG_FILE_NAME), |_| panic!()).is_err());
+        assert!(dir.join("config.txt").exists());
+        assert!(!dir.join(CONFIG_FILE_NAME).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
