@@ -1,7 +1,9 @@
 //! Session behaviour against the real system dictionary.
 //! Skipped when data/system.dict has not been built.
 
-use sweet_engine::{Converter, Dictionary, Key, ListKind, Options, Session, SpanAttr};
+use sweet_engine::{
+    Conversion, Converter, Dictionary, Key, ListKind, Options, Segment, Session, SpanAttr,
+};
 
 /// Session with live conversion and suggestions off (classic behaviour).
 fn plain() -> Session {
@@ -1342,38 +1344,242 @@ fn segment_deletion_uses_the_live_boundary_before_shortcode_reopening() {
     assert_eq!(s.preedit().text, "今日は");
 }
 
+fn preview(parts: &[(&str, &str)]) -> Conversion {
+    Conversion {
+        segments: parts
+            .iter()
+            .map(|&(reading, surface)| Segment {
+                reading: reading.into(),
+                surface: surface.into(),
+                words: Vec::new(),
+            })
+            .collect(),
+        cost: 0,
+    }
+}
+
+#[test]
+fn worker_delivers_the_reranked_conversion_for_segment_deletion() {
+    use std::time::Duration;
+    use sweet_engine::live::LiveConversionWorker;
+
+    static WORKER: LiveConversionWorker = LiveConversionWorker::new();
+    let Some(c) = converter() else { return };
+    let c = Box::leak(Box::new(c.with_reranker(Box::new(PickLast))));
+    let mut s = Session::new();
+    type_str(&mut s, c, "kyouhatenki");
+    let (reading, left) = s.live_request().unwrap();
+    let expected = c.convert_best(&reading, &[], &left).remove(0);
+    assert_ne!(expected.surface(), s.preedit().text);
+    let (tx, rx) = std::sync::mpsc::channel();
+    WORKER.submit(c, reading.clone(), left.clone(), move |request, winner| {
+        tx.send((request, winner)).unwrap();
+    });
+    let (request, winner) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request, reading);
+    assert_eq!(winner, expected);
+    assert!(s.apply_live_for(&request, &left, &winner));
+    assert_eq!(s.preedit().text, expected.surface());
+    assert!(s.handle(c, Key::DeleteSegment));
+    let kept = &expected.segments[..expected.segments.len() - 1];
+    assert_eq!(
+        sweet_engine::romaji::to_hiragana(&s.typed_input()),
+        kept.iter()
+            .map(|seg| seg.reading.as_str())
+            .collect::<String>()
+    );
+}
+
 #[test]
 fn tab_deletion_uses_the_displayed_boundary_for_the_same_reading() {
     let Some(c) = converter() else { return };
     let reading = "きょうはてんき";
     let joined = &c.convert(reading, &[reading.len()], 1)[0];
     assert_eq!(joined.segments.len(), 1);
-    for (surface, expected) in [
-        (joined.surface().as_str(), "kyouha"),
-        ("今日派天気", "kyouhatenki"),
-    ] {
-        let mut s = Session::new();
-        type_str(&mut s, &c, "kyouhatenki");
-        assert_eq!(s.preedit().text, joined.surface());
-        s.apply_live(reading, surface);
-        assert!(s.handle(&c, Key::Tab));
-        assert!(s.is_converting());
-        assert!(s.handle(&c, Key::DeleteSegment));
-        assert_eq!(s.typed_input(), expected);
+    let rewritten = preview(&[("きょう", "今日"), ("はてんき", "派天気")]);
+    let stale = preview(&[("きょう", "別")]);
+    for (winner, expected) in [(joined, ""), (&rewritten, "kyou")] {
+        for tab in [false, true] {
+            let mut s = Session::new();
+            type_str(&mut s, &c, "kyouhatenki");
+            assert_eq!(s.preedit().text, joined.surface());
+            assert_eq!(
+                s.apply_live_conversion(reading, winner),
+                winner.surface() != joined.surface()
+            );
+            assert!(!s.apply_live_for(reading, "古い", &stale));
+            assert!(!s.apply_live_conversion("きょう", &stale));
+            if tab {
+                assert!(s.handle(&c, Key::Tab));
+                assert!(s.is_converting());
+            }
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert_eq!(s.typed_input(), expected);
+        }
     }
 }
 
 #[test]
-fn delete_segment_leaves_raw_pending_and_refined_input_alone() {
+fn refined_prefix_keeps_the_lattice_tail_until_refinement_arrives() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyouha");
+    assert!(s.apply_live_conversion("きょうは", &preview(&[("きょうは", "今日派")])));
+    type_str(&mut s, &c, "ame");
+    assert_eq!(s.preedit().text, "今日派雨");
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.typed_input(), "kyouha");
+}
+
+#[test]
+fn delete_segment_keeps_unfinished_romaji_inside_the_ime() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "ky");
+    assert!(s.can_delete_segment());
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.typed_input(), "k");
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert!(!s.is_active());
+    assert!(!s.can_delete_segment());
+    assert!(!s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.take_commit(), "");
+}
+
+#[test]
+fn delete_segment_removes_dangling_keys_and_does_not_restore_deleted_text() {
+    let Some(c) = converter() else { return };
+    for tail in ["k", "n", "ky"] {
+        for tab in [false, true] {
+            let mut s = Session::new();
+            type_str(&mut s, &c, "kyouhahare");
+            assert!(s.handle(&c, Key::DeleteSegment));
+            type_str(&mut s, &c, "ame");
+            type_str(&mut s, &c, tail);
+            let old = preview(&[("きょうは", "今日は"), ("あめ", "雨")]);
+            s.apply_live_conversion("きょうはあめ", &old);
+            assert!(s.can_delete_segment());
+            if tab {
+                assert!(s.handle(&c, Key::Tab));
+                assert!(s.is_converting());
+            }
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert!(matches!(
+                s.typed_input(),
+                std::borrow::Cow::Borrowed("kyouha")
+            ));
+            assert!(!s.apply_live_conversion("きょうはあめ", &old));
+            assert_eq!(s.preedit().text, "今日は");
+            type_str(&mut s, &c, "hare");
+            assert_eq!(s.typed_input(), "kyouhahare");
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert_eq!(s.preedit().text, "今日は");
+            assert_eq!(s.take_commit(), "");
+        }
+    }
+}
+
+#[test]
+fn delete_segment_handles_sh_both_pending_and_in_a_spelling() {
+    let Some(c) = converter() else { return };
+    let sh_in_mesh = ("kyouhaamesh", "きょうはあめsh");
+    let pending_sh = ("kyouhaharesh", "きょうははれ");
+    for (input, reading) in [sh_in_mesh, pending_sh] {
+        for tab in [false, true] {
+            let mut s = Session::new();
+            type_str(&mut s, &c, input);
+            assert_eq!(s.live_request().unwrap().0, reading);
+            if tab {
+                let suggested = s.candidates().is_some();
+                assert!(s.handle(&c, Key::Tab));
+                assert_eq!(s.is_converting(), suggested);
+            }
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert_eq!(s.typed_input(), "kyouha");
+            assert_eq!(s.preedit().text, "今日は");
+            assert_eq!(s.take_commit(), "");
+        }
+    }
+}
+
+#[test]
+fn delete_segment_uses_the_refined_boundary_when_sh_completes_mesh() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyouhaamesh");
+    let winner = preview(&[("きょうは", "今日は"), ("あ", "あ"), ("めsh", "mesh")]);
+    assert!(s.apply_live_conversion("きょうはあめsh", &winner));
+    assert_eq!(s.preedit().text, "今日はあmesh");
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.typed_input(), "kyouhaa");
+    let mut fresh = Session::new();
+    type_str(&mut fresh, &c, "kyouhaa");
+    assert_eq!(s.preedit(), fresh.preedit());
+    assert_eq!(s.take_commit(), "");
+}
+
+#[test]
+fn delete_segment_replays_only_a_verified_prefix_before_a_typo() {
+    let Some(c) = converter() else { return };
+    for tab in [false, true] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, "kyouhaamekhare");
+        assert_eq!(s.live_request().unwrap().0, "きょうはあめはれ");
+        let old = preview(&[("きょうは", "今日は"), ("あめはれ", "雨晴")]);
+        s.apply_live_conversion("きょうはあめはれ", &old);
+        if tab {
+            assert!(s.handle(&c, Key::Tab));
+            assert!(s.is_converting());
+        }
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert!(matches!(
+            s.typed_input(),
+            std::borrow::Cow::Borrowed("kyouha")
+        ));
+        assert!(!s.apply_live_conversion("きょうはあめはれ", &old));
+        assert_eq!(s.preedit().text, "今日は");
+        type_str(&mut s, &c, "ame");
+        assert_eq!(s.typed_input(), "kyouhaame");
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn delete_segment_inside_a_repaired_prefix_falls_back_to_backspace() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "saisiylono,");
+    let old = preview(&[("さいしょ", "最初"), ("の、", "の、")]);
+    s.apply_live_conversion("さいしょの、", &old);
+    assert!(s.can_delete_segment());
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.typed_input(), "saisiylono");
+    assert_eq!(s.preedit().text, "最初の");
+    assert_eq!(s.take_commit(), "");
+}
+
+#[test]
+fn pending_consonant_preserves_the_refined_boundary() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyouhatenki");
+    let surface = s.preedit().text;
+    assert!(!s.apply_live_conversion("きょうはてんき", &preview(&[("きょうはてんき", &surface)])));
+    type_str(&mut s, &c, "k");
+    assert_eq!(s.preedit().text, format!("{surface}k"));
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.typed_input(), "");
+}
+
+#[test]
+fn delete_segment_leaves_raw_and_unsegmented_input_alone() {
     let Some(c) = converter() else { return };
     let mut raw = plain();
     type_str(&mut raw, &c, "kisha");
-    let mut pending = Session::new();
-    type_str(&mut pending, &c, "kishak");
     let mut refined = Session::new();
     type_str(&mut refined, &c, "kisha");
     assert!(refined.apply_live("きしゃ", "汽車"));
-    for mut s in [raw, pending, refined] {
+    for mut s in [raw, refined] {
         let before = s.preedit();
         assert!(!s.handle(&c, Key::DeleteSegment));
         assert_eq!(s.preedit(), before);
@@ -1445,10 +1651,15 @@ fn tab_delete_segment_uses_the_last_live_boundary_then_resumes_typing() {
 #[test]
 fn tab_delete_segment_cancels_ambiguous_predictions_without_losing_input() {
     let Some(c) = converter() else { return };
-    for (input, live) in [("kyouhatenki", false), ("kyouhatenkik", true)] {
+    let input = "kyouhatenki";
+    for live in [false, true] {
         let mut s = Session::new();
         s.options.live_conversion = live;
         type_str(&mut s, &c, input);
+        if live {
+            let surface_without_boundary = "今日ハ天気";
+            assert!(s.apply_live("きょうはてんき", surface_without_boundary));
+        }
         let before = s.preedit();
         assert!(s.handle(&c, Key::Tab));
         assert!(s.is_converting());
@@ -1510,8 +1721,8 @@ fn live_refinement_applies_only_to_current_reading() {
     type_str(&mut s, &c, "kinounokaigi");
     let (reading, _) = s.live_request().expect("live");
     assert_eq!(reading, "きのうのかいぎ");
-    assert!(!s.apply_live("ちがうよみ", "違う"));
-    assert!(s.apply_live(&reading, "昨日の会議"));
+    assert!(!s.apply_live_conversion("ちがうよみ", &preview(&[("ちがうよみ", "違う")])));
+    assert!(s.apply_live_conversion(&reading, &preview(&[(&reading, "昨日の会議")])));
     assert_eq!(s.preedit().text, "昨日の会議");
     s.handle(&c, Key::Enter);
     assert_eq!(s.take_commit(), "昨日の会議");
@@ -1668,7 +1879,7 @@ fn live_typo_correction_uses_the_corrected_reading() {
     type_str(&mut s, &c, "saisiylo");
     assert_eq!(s.preedit().text, "最初");
     assert_eq!(s.live_request().unwrap().0, "さいしょ");
-    assert!(!s.apply_live("さいしyぉ", "際しyぉ"));
+    assert!(!s.apply_live_conversion("さいしyぉ", &preview(&[("さいしyぉ", "際しyぉ")])));
     s.handle(&c, Key::Enter);
     assert_eq!(s.take_commit(), "最初");
 
@@ -1690,7 +1901,7 @@ fn live_typo_correction_survives_more_keys_and_punctuation() {
         type_str(&mut s, &c, "o,");
         assert_eq!(s.preedit().text, "最初の、");
         assert_eq!(s.live_request().unwrap().0, "さいしょの、");
-        assert!(!s.apply_live("さいしょ", "最初"));
+        assert!(!s.apply_live_conversion("さいしょ", &preview(&[("さいしょ", "最初")])));
         if expand {
             assert!(s.expand_predictions(&c));
             assert_eq!(s.preedit().text, "最初の、");
@@ -1843,7 +2054,10 @@ fn explicit_conversion_keeps_the_live_typo_fix_until_cancelled() {
     assert!(s.handle(&c, Key::Space));
     assert!(s.is_converting());
     assert_eq!(s.preedit().text, "ありがとうございます");
-    assert!(!s.apply_live("ありがとうございます", "ありがとうございます"));
+    assert!(!s.apply_live_conversion(
+        "ありがとうございます",
+        &preview(&[("ありがとうございます", "ありがとうございます")])
+    ));
     assert!(s.handle(&c, Key::Escape));
     let reading = sweet_engine::romaji::to_hiragana(keys);
     assert_eq!(s.preedit().text, reading);

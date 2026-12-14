@@ -492,7 +492,10 @@ impl Session {
         match last.source {
             SegmentSource::PredictionOnly => return,
             SegmentSource::PredictionWithLiveSegment { start } => {
-                self.comp = self.comp.reading_prefix(&last.reading, start);
+                let prefix = self
+                    .comp
+                    .kept_live_prefix(&last.reading, start, cv.corrected);
+                self.comp.keep_prefix_or_backspace(prefix);
                 return;
             }
             SegmentSource::Conversion | SegmentSource::Calculation => {}
